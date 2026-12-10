@@ -36,7 +36,9 @@ Install the free [Tailscale](https://tailscale.com) on the Mac and the phone, th
 tailscale serve --bg 8765
 ```
 
-Open `https://<your-mac>.<tailnet>.ts.net` on the phone. It is encrypted and private to your devices, and you can *Add to Home Screen* to install it as an app. Use `serve`, never `funnel`, which is public.
+The first time, open the link CueReady prints in Terminal (`https://<your-mac>.<tailnet>.ts.net/?token=…`) on the phone. The token is remembered (it is kept in `~/Library/Caches/CueReady/access-token`), and the connection is encrypted and private to your devices. Then use *Add to Home Screen* to install it as an app. Use `serve`, never `funnel`, which is public.
+
+Only the Mac's own browser at `http://127.0.0.1:8765` skips the token. Every other route, including Tailscale and Wi-Fi, needs it.
 
 ## What it does
 

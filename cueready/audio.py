@@ -23,6 +23,13 @@ LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "tta", "mlp", "truehd"}
 # Containers that can make FFmpeg open *other* files or URLs. Refused outright.
 FORBIDDEN_FORMATS = {"hls", "applehttp", "concat", "ffconcat", "dash", "image2", "rtsp", "sdp", "rtp", "tee", "lavfi", "webm_dash_manifest"}
 
+# Sample rates the lossy encoders accept (MP3 320 kbps needs an MPEG-1 rate).
+MP3_RATES = (32000, 44100, 48000)
+AAC_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000)
+
+# Headroom kept below 0 dBFS when a hot source must be turned down to fit an integer format.
+PEAK_CEILING_DB = -0.1
+
 # Where an untouched ("Original") stream copy can go.
 COPY_CONTAINERS = {
     "aac": "m4a", "alac": "m4a", "mp3": "mp3", "flac": "flac",
@@ -162,7 +169,7 @@ def probe(path: Path) -> ProbeResult:
         bits=_bits_of(audio),
         bit_rate=_i(audio.get("bit_rate")) or (_i(fmt.get("bit_rate")) if codec in LOSSY_CODECS else None),
         duration=_f(audio.get("duration")) or _f(fmt.get("duration")),
-        lossy=codec in LOSSY_CODECS,
+        lossy=codec in LOSSY_CODECS and not (codec == "dts" and "MA" in (audio.get("profile") or "")),
         channel_layout=audio.get("channel_layout", ""),
     )
     tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
@@ -199,9 +206,48 @@ def _codec_label(info: StreamInfo) -> str:
     return info.codec.upper()
 
 
+def needs_peak_check(info: ProbeResult, opts: ConvertOptions) -> bool:
+    """Float and lossy sources can exceed 0 dBFS; integer outputs would clip them."""
+    a = info.audio
+    if not (a.lossy or a.bits in ("32f", "64f")):
+        return False
+    if opts.format == "original":
+        return a.codec not in COPY_CONTAINERS and not a.codec.startswith("pcm_")
+    if opts.format in ("mp3", "m4a"):
+        return False
+    return opts.bit_depth != "32f" and not (opts.bit_depth is None and a.bits in ("32f", "64f") and opts.format != "flac")
+
+
+def measure_peak_db(src: Path, timeout: float = 1800) -> Optional[float]:
+    """Sample peak of the first audio stream in dBFS, measured in floating point."""
+    cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-nostats", "-protocol_whitelist", "file", "-i", str(src),
+           "-map", "0:a:0", "-af", "astats=measure_perchannel=none:measure_overall=Peak_level", "-f", "null", "-"]
+    try:
+        err = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stderr
+    except subprocess.TimeoutExpired:
+        return None
+    m = re.findall(r"Peak level dB:\s*(-?[\d.]+|-?inf)", err)
+    if not m or "inf" in m[-1]:
+        return None
+    return float(m[-1])
+
+
+def _headroom(peak_db: Optional[float], depth_label: str, notes: list[str]) -> Optional[str]:
+    """Return a fixed-format volume filter when the source would clip, and say so."""
+    if peak_db is None or peak_db <= PEAK_CEILING_DB:
+        return None
+    cut = round(peak_db - PEAK_CEILING_DB, 2)
+    notes.append(f"The source peaks at {peak_db:+.1f} dBFS, above full scale. To avoid clipping in {depth_label}, "
+                 f"the level was lowered by {cut:.1f} dB. Choose 32-bit float WAV or AIFF to keep the original level.")
+    return f"volume=-{cut:.2f}dB"
+
+
 def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base: Path,
-                    metadata: dict | None = None) -> Plan:
-    """Build the FFmpeg argument list (minus progress flags) and honest notes."""
+                    metadata: dict | None = None, source_peak_db: Optional[float] = None) -> Plan:
+    """Build the FFmpeg argument list (minus progress flags) and honest notes.
+
+    source_peak_db: measured peak (see measure_peak_db) for float/lossy sources;
+    used to avoid clipping when the output is fixed-point."""
     a = info.audio
     notes: list[str] = []
     meta_args: list[str] = ["-map_metadata", "-1"]
@@ -220,15 +266,17 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
             notes.append(f"Source stream ({_codec_label(a)}, {_khz(a.sample_rate)}) copied without re-encoding.")
             return Plan(head + ["-c:a", "copy"] + meta_args + [str(out_base.with_suffix("." + ext))], ext, notes, None, None)
         if a.codec.startswith("pcm_"):
-            ext = "aiff" if a.codec.endswith("be") else "wav"
+            ext = "aiff" if (a.codec.endswith("be") or a.codec == "pcm_s8") else "wav"
             extra = ["-rf64", "auto"] if ext == "wav" else []
-            notes.append(f"Source PCM audio ({a.bits or '?'}-bit, {_khz(a.sample_rate)}) copied without conversion.")
+            depth = _bits_label(a.bits) if a.bits else "PCM"
+            notes.append(f"Source PCM audio ({depth}, {_khz(a.sample_rate)}) copied without conversion.")
             return Plan(head + ["-c:a", "copy"] + extra + meta_args + [str(out_base.with_suffix("." + ext))], ext, notes, None, None)
         # Codec has no standard standalone container (AC-3, WMA, DTS...): decode to FLAC.
         notes.append(f"{a.codec.upper()} cannot be stored on its own in a common file type, so the decoded audio "
-                     "was saved as lossless FLAC. Nothing beyond the source's own quality was lost or gained.")
+                     "was saved as lossless FLAC.")
         target_bits = "24" if (a.lossy or (a.bits and a.bits not in ("16",))) else "16"
-        args = head + ["-c:a", "flac"]
+        gain = _headroom(source_peak_db, f"{target_bits}-bit FLAC", notes)
+        args = head + (["-af", f"aformat=sample_fmts=flt,{gain}"] if gain else []) + ["-c:a", "flac"]
         args += ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"] if target_bits == "24" else ["-sample_fmt", "s16"]
         return Plan(args + meta_args + [str(out_base.with_suffix(".flac"))], "flac", notes, None, target_bits)
 
@@ -241,6 +289,11 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
     if not lossless_out and target_rate > LOSSY_MAX_RATE[fmt]:
         target_rate = LOSSY_MAX_RATE[fmt]
         notes.append(f"{fmt.upper()} supports at most {_khz(target_rate)}; resampled from {_khz(a.sample_rate)}.")
+    elif not lossless_out and target_rate not in (MP3_RATES if fmt == "mp3" else AAC_RATES):
+        candidates = (44100, 48000)
+        target_rate = next((r for r in candidates if r >= target_rate), 48000)
+        notes.append(f"{_khz(a.sample_rate)} can't be encoded as {fmt.upper()} at full bitrate; "
+                     f"resampled to {_khz(target_rate)}.")
     resampling = target_rate != a.sample_rate
     if resampling and target_rate > a.sample_rate:
         notes.append(f"Upsampled from {_khz(a.sample_rate)} to {_khz(target_rate)} for compatibility. "
@@ -264,7 +317,7 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
         else:
             out_layout = "mono"
         notes.append(f"Mixed down from {a.channels} channels to mono.")
-    elif opts.channels == "stereo" and a.channels != 2:
+    elif (opts.channels == "stereo" and a.channels != 2) or (fmt == "mp3" and opts.channels == "original" and a.channels > 2):
         channel_args = ["-ac", "2"]
         channels_changed = True
         if a.channels == 1:
@@ -272,7 +325,8 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
             notes.append("Mono source placed on both stereo channels at full level (it is still mono content).")
         else:
             out_layout = "stereo"
-            notes.append(f"Mixed down from {a.channels} channels to stereo.")
+            why = " (MP3 holds at most 2 channels)" if opts.channels == "original" else ""
+            notes.append(f"Mixed down from {a.channels} channels to stereo{why}.")
 
     # ---- Bit depth / codec
     target_bits: Optional[str] = None
@@ -302,6 +356,15 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
             codec_args += ["-rf64", "auto"]
         if fmt == "aiff":
             codec_args += ["-write_id3v2", "0"]
+            out_ch = 1 if opts.channels == "mono" else 2 if opts.channels == "stereo" else a.channels
+            est = (info.duration or 0) * target_rate * out_ch * {"16": 2, "24": 3, "32f": 4}[target_bits]
+            if est > 4_000_000_000:
+                raise ConvertError("This would be larger than 4 GB, which AIFF can't hold. "
+                                   "Choose WAV (it switches to RF64 automatically) or FLAC.")
+        if target_bits != "32f":
+            gain = _headroom(source_peak_db, f"{_bits_label(target_bits)} {fmt.upper()}", notes)
+            if gain:
+                pre_filters.insert(0, gain)
 
         if a.lossy:
             notes.append(f"Source is lossy ({_codec_label(a)}). The {fmt.upper()} holds that audio exactly, "
@@ -318,10 +381,12 @@ def plan_conversion(src: Path, info: ProbeResult, opts: ConvertOptions, out_base
                          "more quality. Choose Original to keep the source stream as-is.")
 
     # ---- Resampling / dither in one aresample stage (static strings only).
-    exact_16 = a.bits == "16" and not resampling and not channels_changed and not a.lossy
+    if pre_filters:
+        pre_filters.insert(0, "aformat=sample_fmts=flt")
+    exact_16 = a.bits == "16" and not resampling and not pre_filters and not a.lossy
     dither = target_bits == "16" and not exact_16
     filters = []
-    if resampling or dither or channels_changed or target_bits in ("16", "24", "32f"):
+    if resampling or dither or pre_filters or out_layout or target_bits in ("16", "24", "32f"):
         parts = []
         if ffmpeg_info().get("soxr"):
             parts += ["resampler=soxr", "precision=28"]

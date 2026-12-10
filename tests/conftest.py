@@ -64,6 +64,19 @@ def media(tmp_path_factory) -> dict[str, Path]:
     ff("-f", "lavfi", "-i", "sine=d=3", "-c:a", "aac", str(d / "seg.ts"))
     m["hls"] = d / "local.m3u8"
     m["hls"].write_text("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXTINF:3.0,\nseg.ts\n#EXT-X-ENDLIST\n")
+    # Sources louder than full scale (float WAV +1.85 dBFS after the -3 dB upmix; Opus decoding above 0 dBFS).
+    m["hot_float"] = d / "hot_float.wav"
+    ff("-f", "lavfi", "-i", "sine=f=1000:d=2:r=48000", "-af", "volume=14", "-ac", "2", "-c:a", "pcm_f32le", str(m["hot_float"]))
+    m["hot_opus"] = d / "hot.opus"
+    ff("-i", str(m["hot_float"]), "-c:a", "libopus", "-b:a", "128k", str(m["hot_opus"]))
+    # Rates MP3 320 kbps cannot use directly.
+    m["rate22k"] = d / "r22.wav"
+    ff("-f", "lavfi", "-i", "sine=f=1000:d=2:r=22050", "-c:a", "pcm_s16le", str(m["rate22k"]))
+    m["rate37k"] = d / "r37.wav"
+    ff("-f", "lavfi", "-i", "sine=f=1000:d=2:r=37800", "-c:a", "pcm_s16le", str(m["rate37k"]))
+    # 8-bit AIFF (pcm_s8).
+    m["aiff8"] = d / "eight.aiff"
+    ff("-f", "lavfi", "-i", "sine=f=1000:d=1:r=22050", "-c:a", "pcm_s8", str(m["aiff8"]))
     # Not media at all.
     m["text"] = d / "notes.txt"
     m["text"].write_text("hello")

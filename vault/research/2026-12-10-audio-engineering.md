@@ -24,7 +24,15 @@ tags: [research, audio]
 - The result card shows the **source** codec, rate and depth next to the **output** values, and the output values come from an independent ffprobe read of the written file, not from the requested settings.
 
 ## Processing chain
-`[pan for channel changes] → aresample(soxr, precision 28, osr, osf[, TPDF dither]) → encoder`. Every filter string is a fixed literal; no user text reaches `-af`.
+`[aformat=flt → volume (headroom) → pan (channel changes)] → aresample(soxr, precision 28, osr, osf[, TPDF dither]) → encoder`. Every filter string is a fixed literal or a number we format ourselves; no user text reaches `-af`.
+
+- **Headroom (review fix).**
+  - Lossy decodes (Opus, AAC) and float sources can peak above 0 dBFS. Before writing an integer format (16- or 24-bit WAV, AIFF or FLAC, or the FLAC fallback in Original), CueReady measures the true sample peak in floating point (`astats`).
+  - If the peak is above −0.1 dBFS, it lowers the level just enough and says so in a note ("The source peaks at +1.9 dBFS…").
+  - 32-bit float output keeps the original level untouched.
+- **Float processing.** Mixing and gain run in float, so a 16-bit stereo → mono mixdown keeps the extra half bit and gets real dither.
+- **Lossy rates.** MP3 only uses 32/44.1/48 kHz, which 320 kbps needs; AAC only uses standard rates. Other rates are resampled, with a note. MP3 mixes surround down to stereo, with a note.
+- **AIFF size.** AIFF can't exceed 4 GB; such jobs are refused with advice to use WAV (RF64) or FLAC.
 
 - Dither only when going to 16-bit, and not when the source is already exact 16-bit PCM at the same rate and channel count. That case is bit-exact (`test_16bit_source_to_16bit_is_bit_exact`).
 - 24-bit output is written through `osf=s32`, as `pcm_s24le` expects.

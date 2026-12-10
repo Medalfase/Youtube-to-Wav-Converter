@@ -204,9 +204,16 @@ class JobManager:
             if info.has_video:
                 job.notes.append("Audio extracted from a video file; the picture was discarded.")
 
+            peak = None
+            if audio.needs_peak_check(info, job.options):
+                job.stage_detail = "checking peak level"
+                peak = audio.measure_peak_db(job.source_path)
+                job.stage_detail = None
+            if job.cancelled:
+                return self._finish(job, "cancelled")
             job.status = "converting"
             plan = audio.plan_conversion(job.source_path, info, job.options, job.dir / "output",
-                                         {"title": job.title, "artist": job.artist})
+                                         {"title": job.title, "artist": job.artist}, source_peak_db=peak)
             job.notes = job.notes + plan.notes
 
             def on_conv(frac: float) -> None:

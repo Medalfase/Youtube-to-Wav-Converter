@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hmac
+import os
+import secrets
+import threading
 from contextlib import asynccontextmanager
 import json
 import shutil
@@ -23,6 +26,26 @@ from .presets import OptionsError, public_catalog, validate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 COOKIE = "cueready_token"
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
+PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login", "x-forwarded-host")
+MAX_PARALLEL_UPLOADS = 4
+
+
+def load_or_create_token(data_dir: Path) -> str:
+    """A long random token kept across restarts, so a phone's saved login keeps working."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "access-token"
+    try:
+        token = path.read_text().strip()
+        if len(token) >= 24:
+            return token
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(token)
+    return token
 
 PREVIEWABLE = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac", "m4a": "audio/mp4",
                "aiff": "audio/aiff", "opus": "audio/ogg", "ogg": "audio/ogg"}
@@ -53,7 +76,12 @@ def _local_names() -> set[str]:
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or Settings()
+    if not settings.token:
+        settings.token = load_or_create_token(Path(settings.data_dir))
     manager = JobManager(settings)
+    preview_locks: dict[str, threading.Lock] = {}
+    preview_guard = threading.Lock()
+    uploads_in_flight = [0]
     @asynccontextmanager
     async def lifespan(_app):
         yield
@@ -65,13 +93,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.manager = manager
     allowed_hosts = {h.lower() for h in settings.allowed_hosts} | _local_names()
 
-    def host_ok(host: str) -> bool:
-        host = host.lower()
+    def bare_host(host: str) -> str:
+        host = host.lower().strip()
         if host.startswith("["):
-            host = host.split("]")[0] + "]"
-        else:
-            host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-        return host in allowed_hosts or host.endswith(".ts.net") or host == "testserver"
+            return host.split("]")[0] + "]"
+        return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+    def host_ok(host: str) -> bool:
+        h = bare_host(host)
+        return h in allowed_hosts or h.endswith(".ts.net")
+
+    def is_local_browser(request: Request) -> bool:
+        """This Mac's own browser talking straight to the server: no token needed.
+        Anything proxied (Tailscale Serve, a reverse proxy) or addressed by another
+        name must present the token, even though it arrives from 127.0.0.1."""
+        client = request.client.host if request.client else ""
+        if client not in ("127.0.0.1", "::1"):
+            return False
+        if bare_host(request.headers.get("host", "")) not in LOOPBACK_NAMES:
+            return False
+        return not any(h in request.headers for h in PROXY_HEADERS)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -79,12 +120,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not host_ok(request.headers.get("host", "")):
             return JSONResponse({"error": "Unknown host"}, status_code=421)
         # Cross-site protection for anything that changes state.
+        # The Origin must be this very site, not merely another allowed name.
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("origin")
-            if origin and not host_ok(urlparse(origin).netloc):
+            if origin and urlparse(origin).netloc.lower() != request.headers.get("host", "").lower():
                 return JSONResponse({"error": "Cross-site request refused"}, status_code=403)
         path = request.url.path
-        if settings.token:
+        if not is_local_browser(request):
             supplied = request.query_params.get("token")
             if supplied and path == "/" and hmac.compare_digest(supplied, settings.token):
                 resp = RedirectResponse("/", status_code=303)
@@ -109,7 +151,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     # ------------------------------------------------------------------ info
     @app.get("/api/ping")
     def ping():
-        return {"ok": True, "auth_required": bool(settings.token)}
+        return {"ok": True}
 
     @app.get("/api/health")
     def health():
@@ -182,6 +224,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         declared = int(request.headers.get("content-length") or 0)
         if declared > settings.max_upload_bytes:
             raise HTTPException(413, f"File is larger than the {settings.max_upload_bytes // 2**20} MB limit")
+        free = shutil.disk_usage(manager.root).free
+        if free < max(declared, 1) * 3 + 512 * 2**20:   # source + output + preview, plus a margin
+            raise HTTPException(507, "Not enough free disk space on the Mac for this file")
+        if uploads_in_flight[0] >= MAX_PARALLEL_UPLOADS:
+            raise HTTPException(429, "Too many uploads at once; wait for one to finish")
+        uploads_in_flight[0] += 1
+        try:
+            return await _receive_upload(request, filename, opts, preset)
+        finally:
+            uploads_in_flight[0] -= 1
+
+    async def _receive_upload(request: Request, filename: str, opts, preset):
         job = manager.new_upload(filename, opts, preset)
         received = 0
         try:
@@ -267,11 +321,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         job = _job(job_id)
         src = _output(job)
         dest = job.dir / "preview.m4a"
-        if not dest.exists():
-            try:
-                audio.make_preview(src, dest)
-            except (subprocess.SubprocessError, OSError):
-                raise HTTPException(500, "Couldn't build a preview") from None
+        with preview_guard:
+            lock = preview_locks.setdefault(job.id, threading.Lock())
+        with lock:  # one encoder per job; others wait, then reuse the finished file
+            if not dest.exists():
+                tmp = job.dir / "preview.partial.m4a"
+                try:
+                    audio.make_preview(src, tmp)
+                    os.replace(tmp, dest)
+                except (subprocess.SubprocessError, OSError):
+                    tmp.unlink(missing_ok=True)
+                    raise HTTPException(500, "Couldn't build a preview") from None
         return FileResponse(dest, media_type="audio/mp4")
 
     @app.get("/api/jobs/{job_id}/artwork")

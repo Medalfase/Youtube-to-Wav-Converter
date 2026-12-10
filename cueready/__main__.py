@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import secrets
 import socket
 import sys
 import threading
@@ -57,7 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.allow_private_urls:
         s.allow_private_urls = True
     s.direct_only = a.direct_only
-    s.token = a.token or s.token or (secrets.token_urlsafe(24) if s.lan else None)
+    from .server import load_or_create_token
+    s.token = a.token or s.token or load_or_create_token(Path(s.data_dir))
 
     try:
         from .audio import ffmpeg_path
@@ -70,9 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     from .server import create_app
 
     app = create_app(s)
-    local = f"http://127.0.0.1:{s.port}/" + (f"?token={s.token}" if s.token else "")
+    local = f"http://127.0.0.1:{s.port}/"
     print(f"\n  CueReady {__version__}")
     print(f"  On this Mac:   {local}")
+    print(f"  Phone / Tailscale: open https://<your-mac>.<tailnet>.ts.net/?token={s.token} once")
     if s.lan:
         lan = f"http://{_lan_ip()}:{s.port}/?token={s.token}"
         print(f"  On your phone: {lan}")

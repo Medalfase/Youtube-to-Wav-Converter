@@ -10,7 +10,7 @@ Two background agents ran.
 
 - **Decision Council.** A quick panel with three viewpoints: Optimist, Pessimist and Pragmatist. The Chair wrote all three itself in one pass, because it had no tool to run separate advisors. Treat the agreement as a weaker check than a full council.
 - **Compliance and hosting research.** A separate agent with web sources, summarised in the [technical research](../research/2026-12-10-technical-research.md).
-- **Independent code review.** Security and audio; see the [milestone report](../progress/2026-12-10-mvp-milestone.md).
+- **Independent code review.** Security and audio. Nine confirmed findings, all fixed; see the [milestone report](../progress/2026-12-10-mvp-milestone.md#independent-review-security--audio-applied). The review found that two Council items were weaker than first built: the token was missing behind Tailscale Serve, and the Origin check was too loose.
 
 ## Scores
 | Option | Optimist | Pessimist | Pragmatist | Average |
@@ -28,7 +28,7 @@ The Council's confidence was 72/100. Its estimate is a 65% chance that YouTube r
 | Argument-list FFmpeg, fixed filters | Done, tested |
 | Refuse crafted playlists, `-protocol_whitelist` | Done, tested (HLS fixture) |
 | SSRF: no generic extractor, block private IPs | Done, tested |
-| Host/Origin checks, constant-time token | Done, tested |
+| Host/Origin checks, constant-time token | Done, tested; tightened after the independent review |
 | Size and job limits, TTL cleanup | Done, tested |
 | "Original" = stream copy; lossy and upsampling labels | Done, tested |
 | TPDF dither to 16-bit | Done, tested |

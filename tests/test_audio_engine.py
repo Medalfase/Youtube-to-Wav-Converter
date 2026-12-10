@@ -12,7 +12,8 @@ from verify_audio import inspect
 def convert(src, tmp_path, **raw):
     info = audio.probe(src)
     opts = validate(raw)
-    plan = audio.plan_conversion(src, info, opts, tmp_path / "out", {"title": "T", "artist": "A"})
+    peak = audio.measure_peak_db(src) if audio.needs_peak_check(info, opts) else None
+    plan = audio.plan_conversion(src, info, opts, tmp_path / "out", {"title": "T", "artist": "A"}, source_peak_db=peak)
     seen = []
     audio.run_ffmpeg(plan.args, info.duration, seen.append)
     out = tmp_path / f"out.{plan.extension}"
@@ -162,3 +163,69 @@ def test_no_shell_and_static_filters(media, tmp_path):
     af = plan.args[plan.args.index("-af") + 1]
     assert "x'" not in af
     assert "title=x'; -f null /dev/null; aresample=1" in plan.args
+
+
+# ----------------------------------------------------------------- review regressions
+
+def test_hot_float_source_is_not_clipped(media, tmp_path):
+    """A float source peaking at +4.9 dBFS must not be hard-clipped into 24-bit."""
+    out, plan = convert(media["hot_float"], tmp_path, preset="qlab")
+    x, _ = sf.read(out)
+    peak_db = 20 * np.log10(np.abs(x).max())
+    assert -0.2 < peak_db <= -0.09
+    assert np.count_nonzero(np.abs(x) > 0.9999) == 0            # no flat-topped samples
+    assert any("above full scale" in n and "lowered by" in n for n in plan.notes)
+
+
+def test_hot_float_kept_in_32f(media, tmp_path):
+    out, plan = convert(media["hot_float"], tmp_path, format="wav", sample_rate=None, bit_depth="32f", channels="original")
+    x, _ = sf.read(out)
+    assert 20 * np.log10(np.abs(x).max()) > 1.5          # fixture peaks at +1.85 dBFS; level kept
+    assert not any("lowered" in n for n in plan.notes)
+
+
+def test_hot_opus_not_clipped(media, tmp_path):
+    out, plan = convert(media["hot_opus"], tmp_path, preset="qlab")
+    x, _ = sf.read(out)
+    assert np.abs(x).max() < 0.9999 and any("lowered by" in n for n in plan.notes)
+
+
+def test_normal_level_source_unchanged(media, tmp_path):
+    out, plan = convert(media["webm"], tmp_path, preset="qlab")
+    assert not any("lowered" in n for n in plan.notes)
+
+
+def test_16bit_stereo_to_mono_is_really_dithered(media, tmp_path):
+    out, plan = convert(media["wav16"], tmp_path, format="wav", sample_rate=44100, bit_depth="16", channels="mono")
+    assert any("TPDF" in n for n in plan.notes)
+    plan_af = plan.args[plan.args.index("-af") + 1]
+    assert plan_af.startswith("aformat=sample_fmts=flt,pan=mono")
+
+
+def test_mp3_odd_rates_and_surround(media, tmp_path):
+    out, plan = convert(media["rate22k"], tmp_path, preset="mp3_320")
+    d = audio.describe_output(out)
+    assert d["sample_rate"] == 44100 and d["bit_rate"] >= 300_000
+    (tmp_path / "b").mkdir()
+    out, plan = convert(media["rate37k"], tmp_path / "b", preset="mp3_320")
+    assert audio.describe_output(out)["sample_rate"] == 44100
+    (tmp_path / "c").mkdir()
+    out, plan = convert(media["ac3"], tmp_path / "c", preset="mp3_320")
+    assert audio.describe_output(out)["channels"] == 2
+    assert any("MP3 holds at most 2 channels" in n for n in plan.notes)
+
+
+def test_aiff_over_4gb_refused(media, tmp_path):
+    info = audio.probe(media["wavf32"])
+    info.duration = 200 * 60   # 200 min of 96k/32f stereo ≈ 9 GB
+    with pytest.raises(audio.ConvertError, match="4 GB"):
+        audio.plan_conversion(media["wavf32"], info, validate({"format": "aiff", "sample_rate": 96000,
+                              "bit_depth": "32f", "channels": "stereo"}), tmp_path / "o")
+
+
+def test_original_8bit_aiff_and_float_label(media, tmp_path):
+    out, plan = convert(media["aiff8"], tmp_path, preset="original")
+    assert plan.extension == "aiff" and out.exists()
+    (tmp_path / "f").mkdir()
+    _, plan = convert(media["wavf32"], tmp_path / "f", preset="original")
+    assert any("32-bit float" in n for n in plan.notes) and not any("32f-bit" in n for n in plan.notes)

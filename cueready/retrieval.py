@@ -72,8 +72,11 @@ def drm_service(url: str) -> Optional[str]:
 
 
 def _is_public(ip: ipaddress._BaseAddress) -> bool:
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified or getattr(ip, "is_site_local", False))
+    # is_global excludes private, loopback, link-local, reserved and the
+    # 100.64.0.0/10 shared range that Tailscale and carrier NAT use.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
 
 
 def check_url(url: str, allow_private: bool = False) -> str:
@@ -116,6 +119,14 @@ def fetch_direct(url: str, dest_dir: Path, max_bytes: int, on_progress: Callable
         for _ in range(6):
             check_url(current, allow_private)
             with client.stream("GET", current) as resp:
+                # Check the address we actually connected to: DNS may have
+                # answered differently than during check_url (DNS rebinding).
+                if not allow_private:
+                    stream = resp.extensions.get("network_stream")
+                    peer = stream.get_extra_info("server_addr") if stream else None
+                    if not peer or not _is_public(ipaddress.ip_address(str(peer[0]).split("%")[0])):
+                        raise RetrievalError("That link resolved to a local or private network address, "
+                                             "which is blocked.")
                 if resp.is_redirect:
                     current = urljoin(current, resp.headers.get("location", ""))
                     continue
