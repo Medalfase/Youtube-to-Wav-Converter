@@ -1,0 +1,6 @@
+# Runtime dependencies (Python 3.11+). FFmpeg is installed separately: brew install ffmpeg
+fastapi>=0.115
+uvicorn>=0.30
+httpx>=0.27
+yt-dlp[default]>=2026.12.6   # link retrieval; [default] includes yt-dlp-ejs for YouTube's JS challenges
+qrcode>=7.4                   # optional: prints a QR code for phone access in --lan mode

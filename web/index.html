@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0e12">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CueReady">
+  <title>CueReady</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="CueReady home">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#ffb020"/><path d="M7 17h3l2-6 3 12 3-15 3 12 2-3h2" fill="none" stroke="#0c0e12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>CueReady</span>
+    </a>
+    <nav class="topnav">
+      <button type="button" class="ghost" id="historyBtn" aria-haspopup="dialog">History</button>
+      <button type="button" class="ghost status" id="statusBtn" aria-haspopup="dialog" title="System status">
+        <span class="dot" id="statusDot"></span><span class="sr-only">System status</span>
+      </button>
+    </nav>
+  </header>
+
+  <div class="banner hidden" id="banner" role="status"></div>
+
+  <main>
+    <section class="composer" id="composer" aria-label="New conversion">
+      <h1 class="headline">Audio for the show, ready in one step.</h1>
+      <p class="subline">Paste a link you're authorized to download, or drop audio and video files. Pick a preset, convert, preview, download.</p>
+
+      <div class="input-shell" id="dropZone">
+        <textarea id="urlInput" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off"
+          placeholder="Paste a link or add files"
+          aria-label="Media links, one per line"></textarea>
+        <div class="input-actions">
+          <button type="button" class="chip" id="pasteBtn">Paste</button>
+          <label class="chip" for="fileInput">Files…</label>
+          <input type="file" id="fileInput" multiple accept="audio/*,video/*,.wav,.aif,.aiff,.flac,.mp3,.m4a,.aac,.ogg,.opus,.webm,.mkv,.mov,.mp4,.ac3,.caf" hidden>
+        </div>
+      </div>
+      <ul class="file-list" id="fileList" aria-label="Files to convert"></ul>
+
+      <fieldset class="presets" id="presets">
+        <legend>Preset</legend>
+        <!-- filled by app.js -->
+      </fieldset>
+
+      <details class="custom" id="customBox">
+        <summary>Adjust format &amp; quality</summary>
+        <div class="custom-grid">
+          <label>Format<select id="optFormat"></select></label>
+          <label>Sample rate<select id="optRate"></select></label>
+          <label id="depthField">Bit depth<select id="optDepth"></select></label>
+          <label>Channels<select id="optChannels"></select></label>
+          <label id="bitrateField">Bitrate<select id="optBitrate"></select></label>
+        </div>
+        <p class="hint" id="customHint"></p>
+      </details>
+
+      <label class="consent hidden" id="consentRow">
+        <input type="checkbox" id="consent">
+        <span>I own this media or have permission to download it. No DRM-protected sources.</span>
+      </label>
+
+      <button type="button" class="convert" id="convertBtn" disabled>Convert</button>
+      <p class="error-text hidden" id="formError" role="alert"></p>
+    </section>
+
+    <section class="jobs" id="jobs" aria-label="Conversions" aria-live="polite"></section>
+  </main>
+
+  <footer class="foot">
+    <p>Runs on your own computer. Files are deleted automatically after a few hours. Only use media you own or are licensed to use; DRM-protected services are not supported.</p>
+  </footer>
+
+  <dialog id="historyDlg" class="sheet" aria-labelledby="historyTitle">
+    <div class="sheet-head">
+      <h2 id="historyTitle">History</h2>
+      <div>
+        <button type="button" class="ghost small" id="clearHistory">Clear</button>
+        <button type="button" class="ghost small" data-close>Close</button>
+      </div>
+    </div>
+    <p class="hint">Kept on this device only.</p>
+    <ul class="history" id="historyList"></ul>
+  </dialog>
+
+  <dialog id="statusDlg" class="sheet" aria-labelledby="statusTitle">
+    <div class="sheet-head">
+      <h2 id="statusTitle">System status</h2>
+      <button type="button" class="ghost small" data-close>Close</button>
+    </div>
+    <dl class="kv" id="statusList"></dl>
+    <p class="hint">To update link support, run <code>./start.sh --update</code> on the Mac.</p>
+  </dialog>
+
+  <template id="jobTpl">
+    <article class="job">
+      <div class="art"><img alt="" hidden><span class="art-glyph" aria-hidden="true">♪</span></div>
+      <div class="body">
+        <div class="title-row">
+          <div class="titles">
+            <h3 class="title"></h3>
+            <p class="meta"></p>
+          </div>
+          <button type="button" class="icon-btn cancel" title="Cancel" aria-label="Cancel">✕</button>
+        </div>
+        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+          <div class="bar"></div>
+        </div>
+        <p class="phase"></p>
+        <div class="result" hidden>
+          <audio controls preload="metadata"></audio>
+          <dl class="specs"></dl>
+          <p class="source-line"></p>
+          <ul class="notes"></ul>
+          <div class="actions">
+            <a class="download" download>Download</a>
+            <div class="again">
+              <select class="again-select" aria-label="Convert again with another preset"></select>
+              <button type="button" class="ghost again-btn">Convert again</button>
+            </div>
+            <button type="button" class="ghost another">Convert another</button>
+          </div>
+        </div>
+      </div>
+    </article>
+  </template>
+</body>
+</html>
